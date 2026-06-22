@@ -15,6 +15,7 @@ from .builtin     import (
     UrlDetector, InlineCodeDetector, SymbolDetector, NumberDetector,
     EquationDetector, DateDetector, PhoneDetector, AcronymDetector,
 )
+from .lexicon     import LexiconDetector, load_lexicon, lexicon_path
 from .rule_reader import rule_based_reader
 
 __all__ = [
@@ -22,7 +23,8 @@ __all__ = [
     "Pipeline", "normalize_text",
     "UrlDetector", "InlineCodeDetector", "SymbolDetector",
     "NumberDetector", "EquationDetector", "DateDetector", "PhoneDetector",
-    "AcronymDetector",
+    "AcronymDetector", "LexiconDetector",
+    "load_lexicon", "lexicon_path",
     "rule_based_reader",
     "default_pipeline",
 ]
@@ -37,5 +39,6 @@ def default_pipeline() -> Pipeline:
         DateDetector(),           # priority 40
         PhoneDetector(),          # priority 50
         NumberDetector(),         # priority 60
+        LexiconDetector(),        # priority 65  (pronunciation dict + hyphens)
         SymbolDetector(),         # priority 70
     ])
