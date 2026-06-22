@@ -238,6 +238,19 @@ To add a new backend, subclass `mellifluous.Backend` (see
 `src/mellifluous/synthesize/base.py`), wire it into `make_backend`, and the
 rest of the pipeline picks it up unchanged.
 
+## Speak aloud: daemon, menu-bar & hotkeys
+
+A resident daemon (`mellifluous-daemon`) keeps the model warm and serializes
+playback; `mellifluous-say` enqueues short messages from any tool or agent.
+Instead of auto-playing (interrupting), messages **queue silently** and you
+play them when ready — from a `rumps` **menu-bar app** (`mellifluous[menubar]`),
+from global **skhd hotkeys** (⌘⌥R read-clipboard-now, ⌘⌥P play/pause-or-next,
+⌘⌥,/. seek, ⌘⌥S stop), or programmatically over the socket. Includes arrival
+notifications + a configurable sound, and pause/seek transport.
+
+See **[docs/menubar.md](docs/menubar.md)** for the full feature, and
+[examples/menubar/](examples/menubar/) for the LaunchAgent + skhd templates.
+
 ## Status and non-goals
 
 Personal project, not on PyPI. The parser is
