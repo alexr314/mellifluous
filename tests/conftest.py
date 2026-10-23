@@ -14,6 +14,13 @@ import pytest
 from mellifluous.detect import lexicon as _lexicon
 
 
+@pytest.fixture(autouse=True)
+def _isolated_runtime(tmp_path, monkeypatch):
+    """Give every test its own empty runtime dir so the daemon's queue
+    persistence never touches the real ~/.mellifluous or leaks between tests."""
+    monkeypatch.setenv("MELLIFLUOUS_RUNTIME_DIR", str(tmp_path))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _isolated_lexicon(tmp_path_factory):
     empty = tmp_path_factory.mktemp("lexicon") / "lexicon.txt"

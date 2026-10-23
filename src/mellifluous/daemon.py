@@ -29,16 +29,24 @@ Design notes
   it and `seek` jumps ±N seconds — all without re-synthesizing.
 
 Protocol: newline-delimited JSON over a Unix socket. One request per line:
-  {"cmd": "say", "text": "...", "voice": "scott", "name": "backend", "play": false}
+  {"cmd": "say", "text": "...", "voice": "scott", "name": "backend",
+   "cwd": "/path", "play": false}
                        -> enqueue (play=true plays it now, even in hold mode);
                           reply {"ok": true, "id": N, "queued": M}
   {"cmd": "list"}      -> {"ok": true, "hold": bool, "playing": id|null,
-                           "items": [{"id", "name", "text", "state"}, ...]}
+                           "items": [{"id", "name", "text", "cwd", "state"}, ...]}
   {"cmd": "play", "id": N}      -> play that message next; {"ok": bool}
+  {"cmd": "play_all", "ids": [N, ...]} -> play those in order, even in hold
+                          mode (menu-bar "Play all from <focus>"); {"ok", "playing": K}
   {"cmd": "dismiss", "id": N}   -> drop one message (aborts it if playing); {"ok": bool}
+  {"cmd": "dismiss_many", "ids": [N, ...]} -> drop a set ("Dismiss all from
+                          <focus>"); {"ok": true, "dismissed": K}
   {"cmd": "dismiss_all"}        -> clear the queue; {"ok": true, "dismissed": N}
   {"cmd": "hold", "hold": bool} -> set hold mode; {"ok": true, "hold": bool}
   {"cmd": "stop"}      -> cut off the current message; the queue is kept
+  {"cmd": "next"}      -> skip to the next message (⌘⌥N); forward through review
+                          history if reviewing, else the next queued one
+  {"cmd": "back"}      -> replay the previous message (⌘⌥B); repeat walks further back
   {"cmd": "toggle"}    -> play/pause the current message; {"ok", "paused", "position", "duration"}
   {"cmd": "seek", "seconds": N} -> move the cursor ±N s; {"ok", "paused", "position", "duration"}
   {"cmd": "status"}    -> {"ok": true, "queued": N, "hold": bool, "paused": bool, "voices": [...]}
@@ -72,6 +80,7 @@ def socket_path() -> Path:
 
 DEFAULT_VOICE = os.environ.get("MELLIFLUOUS_VOICE", "scott")
 GAP_SECONDS = float(os.environ.get("MELLIFLUOUS_GAP", "5"))
+HISTORY_MAX = int(os.environ.get("MELLIFLUOUS_HISTORY", "30"))  # replayable back-history depth
 # Dev/test: skip model load + audio, simulate playback duration instead.
 _FAKE_AUDIO = bool(os.environ.get("MELLIFLUOUS_FAKE_AUDIO"))
 # Hold-by-default: incoming messages queue silently instead of auto-playing.
@@ -80,6 +89,33 @@ _FAKE_AUDIO = bool(os.environ.get("MELLIFLUOUS_FAKE_AUDIO"))
 _HOLD_DEFAULT = os.environ.get("MELLIFLUOUS_HOLD", "1").lower() not in ("0", "false", "no", "off", "")
 
 log = logging.getLogger("mellifluous.daemon")
+
+
+def _refresh_audio_devices() -> Optional[str]:
+    """Re-read the current audio device list and system default output.
+
+    PortAudio enumerates devices once at initialization and caches the default,
+    so a long-running daemon that started before you connected AirPods keeps
+    routing to the old default (the built-in speakers) — the newly-connected
+    device may not even be in its list. Cycling terminate/initialize refreshes
+    that view so the next stream follows whatever the system default is *now*.
+
+    Safe only when no stream is open; playback is serialized, so we call this
+    between messages (at the top of a fresh playback). Returns the resolved
+    output device name for logging, or None on failure (we then fall back to
+    PortAudio's current default rather than crash playback).
+    """
+    import sounddevice as sd
+    try:
+        try:
+            sd._terminate()
+        except Exception:
+            pass
+        sd._initialize()
+        return sd.query_devices(kind="output").get("name")
+    except Exception:
+        log.exception("audio device refresh failed; using current default")
+        return None
 
 
 class Speaker:
@@ -101,7 +137,14 @@ class Speaker:
         self._cv = threading.Condition()
         self._hold = hold                       # don't auto-play; wait to be driven
         self._play_now: Optional[int] = None     # id explicitly requested to play next
+        self._play_batch: list[int] = []         # ids to play in order ("Play all from <focus>")
         self._playing_id: Optional[int] = None
+        # Recently-played messages, oldest first, for the ⌘⌥B/⌘⌥N "back / next"
+        # review. In-memory only (not persisted), capped at _HISTORY_MAX.
+        self._history: list[dict] = []
+        self._hist_cursor: Optional[int] = None   # None = live; else an index into _history
+        self._replay: Optional[dict] = None       # a synthetic (history) item to play next
+        self._skip_gap = False                    # skip the inter-message gap once (for skips/replays)
         self._last_name: Optional[str] = None
         self._last_finished = 0.0
         # Set by stop/dismiss: aborts the in-flight message's playback (and the
@@ -111,23 +154,26 @@ class Speaker:
         # controls can reach it. None when nothing is playing.
         self._current_player: Optional["_Player"] = None
         self._player_lock = threading.Lock()
+        self._last_device: Optional[str] = None   # last logged output device
+        self._load_persisted()                    # restore the queue across restarts
         self._worker = threading.Thread(target=self._run, name="speaker", daemon=True)
 
     def start(self) -> None:
         self._worker.start()
 
     def enqueue(self, *, text: str, voice: Optional[str], name: Optional[str],
-                play_now: bool = False) -> dict:
+                cwd: Optional[str] = None, play_now: bool = False) -> dict:
         with self._cv:
             self._next_id += 1
             item = {"id": self._next_id, "text": text, "voice": voice,
-                    "name": name, "state": "queued"}
+                    "name": name, "cwd": cwd, "state": "queued"}
             self._items.append(item)
             if play_now:
                 # Deliberate "say this now" (e.g. ⌘⌥R clipboard read): play it
                 # even in hold mode, ahead of anything else queued.
                 self._play_now = item["id"]
             queued = sum(1 for x in self._items if x["state"] == "queued")
+            self._persist()
             self._cv.notify_all()
         return {"id": item["id"], "queued": queued, "playing_now": play_now}
 
@@ -139,6 +185,65 @@ class Speaker:
             self._play_now = msg_id
             self._cv.notify_all()
             return True
+
+    def play_all(self, ids: list[int]) -> int:
+        """Queue a batch of messages to play in the given order (e.g. "Play all
+        from <focus>"). Filters to ids still queued; plays even in hold mode."""
+        with self._cv:
+            queued = {x["id"] for x in self._items if x["state"] == "queued"}
+            self._play_batch = [i for i in ids if i in queued]
+            self._cv.notify_all()
+            return len(self._play_batch)
+
+    # --- back / next review (⌘⌥B / ⌘⌥N) ---
+
+    def _synthetic(self, h: dict) -> dict:
+        """A one-off 'play this text now' item (a history replay), not in the queue."""
+        return {"_synthetic": True, "id": -1, "text": h.get("text", ""),
+                "voice": h.get("voice"), "name": h.get("name"), "cwd": h.get("cwd"),
+                "state": "playing"}
+
+    def _push_history(self, item: dict) -> None:
+        self._history.append({k: item.get(k) for k in ("text", "voice", "name", "cwd")})
+        if len(self._history) > HISTORY_MAX:
+            del self._history[:-HISTORY_MAX]
+
+    def back(self) -> dict:
+        """Replay the previous message; repeated calls walk further back."""
+        with self._cv:
+            if not self._history:
+                return {"ok": False, "error": "no history"}
+            if self._hist_cursor is None:
+                self._hist_cursor = len(self._history) - 1
+            else:
+                self._hist_cursor = max(0, self._hist_cursor - 1)
+            self._replay = self._synthetic(self._history[self._hist_cursor])
+            self._skip_gap = True
+            self._stop.set()                      # interrupt whatever's playing
+            self._cv.notify_all()
+            return {"ok": True, "index": self._hist_cursor, "of": len(self._history)}
+
+    def next(self) -> dict:
+        """Skip to the next message. While reviewing history, step forward through
+        it and then resume the live queue; otherwise skip the current queued
+        message and play the next queued one."""
+        with self._cv:
+            if self._hist_cursor is not None:
+                self._hist_cursor += 1
+                if self._hist_cursor <= len(self._history) - 1:
+                    self._replay = self._synthetic(self._history[self._hist_cursor])
+                    self._skip_gap = True
+                    self._stop.set()
+                    self._cv.notify_all()
+                    return {"ok": True, "index": self._hist_cursor, "of": len(self._history)}
+                self._hist_cursor = None           # walked past the newest — back to live
+            nxt = next((x for x in self._items if x["state"] == "queued"), None)
+            self._skip_gap = True
+            self._stop.set()                       # cut the current one short
+            if nxt is not None:
+                self._play_now = nxt["id"]
+            self._cv.notify_all()
+            return {"ok": True, "next": nxt["id"] if nxt else None}
 
     def dismiss(self, msg_id: int) -> bool:
         """Drop one message. If it's currently playing, cut it off."""
@@ -152,8 +257,28 @@ class Speaker:
                 self._items = [x for x in self._items if x["id"] != msg_id]
                 if self._play_now == msg_id:
                     self._play_now = None
+                self._play_batch = [i for i in self._play_batch if i != msg_id]
+            self._persist()
             self._cv.notify_all()
             return True
+
+    def dismiss_many(self, ids: list[int]) -> int:
+        """Drop a set of messages (e.g. "Dismiss all from <focus>"). Cuts off
+        the current message if it's in the set; the worker then removes it."""
+        with self._cv:
+            idset = set(ids)
+            if any(x["id"] in idset and x["state"] == "playing" for x in self._items):
+                self._stop.set()
+            before = len(self._items)
+            # Remove queued targets now; leave a playing target for the worker.
+            self._items = [x for x in self._items
+                           if x["id"] not in idset or x["state"] == "playing"]
+            self._play_batch = [i for i in self._play_batch if i not in idset]
+            if self._play_now in idset:
+                self._play_now = None
+            self._persist()
+            self._cv.notify_all()
+            return before - len(self._items)
 
     def dismiss_all(self) -> int:
         """Clear the whole queue (and cut off anything playing)."""
@@ -163,6 +288,8 @@ class Speaker:
                 self._stop.set()
             self._items = []
             self._play_now = None
+            self._play_batch = []
+            self._persist()
             self._cv.notify_all()
         return n
 
@@ -176,6 +303,7 @@ class Speaker:
         self._stop.set()
         with self._cv:
             self._play_now = None      # also cancel any pending explicit play
+            self._play_batch = []      # ...and cancel the rest of a "Play all" run
             self._cv.notify_all()
 
     def set_hold(self, hold: bool) -> bool:
@@ -224,7 +352,8 @@ class Speaker:
                 "playing": self._playing_id,
                 "paused": self._is_paused(),
                 "items": [
-                    {"id": x["id"], "name": x["name"], "text": x["text"], "state": x["state"]}
+                    {"id": x["id"], "name": x["name"], "text": x["text"],
+                     "cwd": x.get("cwd"), "state": x["state"]}
                     for x in self._items
                 ],
             }
@@ -237,6 +366,49 @@ class Speaker:
             voices = sorted(self._readers)
         return {"ok": True, "queued": queued, "hold": hold,
                 "paused": self._is_paused(), "voices": voices}
+
+    # --- persistence (survive daemon restarts + crashes) ---
+
+    def _queue_path(self) -> Path:
+        return runtime_dir() / "queue.json"
+
+    def _persist(self) -> None:
+        """Write the queue to disk. Caller must hold self._cv.
+
+        Only the durable fields are saved (not transient play/pause state); an
+        atomic temp-write + replace avoids leaving a half-written file.
+        """
+        data = {
+            "next_id": self._next_id,
+            "items": [{k: x.get(k) for k in ("id", "text", "voice", "name", "cwd")}
+                      for x in self._items],
+        }
+        path = self._queue_path()
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(data))
+            tmp.replace(path)
+        except OSError:
+            log.exception("failed to persist queue to %s", path)
+
+    def _load_persisted(self) -> None:
+        """Restore the queue saved by a previous run. Everything comes back as
+        'queued' (nothing is mid-play after a restart)."""
+        try:
+            data = json.loads(self._queue_path().read_text())
+        except (OSError, ValueError):
+            return
+        loaded = []
+        for x in data.get("items", []):
+            if isinstance(x, dict) and "id" in x:
+                loaded.append({"id": int(x["id"]), "text": x.get("text", ""),
+                               "voice": x.get("voice"), "name": x.get("name"),
+                               "cwd": x.get("cwd"), "state": "queued"})
+        self._items = loaded
+        self._next_id = max(int(data.get("next_id", 0)),
+                            max((it["id"] for it in loaded), default=0))
+        if loaded:
+            log.info("restored %d queued message(s) from %s", len(loaded), self._queue_path())
 
     def _reader_for(self, voice: str):
         with self._readers_lock:
@@ -269,11 +441,14 @@ class Speaker:
 
         while True:
             item = self._take_next()
+            synthetic = item.get("_synthetic")     # a ⌘⌥B history replay, not a queue item
             # Fresh message: a stop from the past does not pre-empt it.
             self._stop.clear()
             with self._cv:
-                item["state"] = "playing"
-                self._playing_id = item["id"]
+                if not synthetic:
+                    item["state"] = "playing"
+                    self._playing_id = item["id"]
+                    self._hist_cursor = None        # playing live queue content exits review
                 self._cv.notify_all()
             try:
                 self._play(item)
@@ -281,7 +456,10 @@ class Speaker:
                 log.exception("playback failed for item %r", item)
             with self._cv:
                 self._playing_id = None
-                self._items = [x for x in self._items if x["id"] != item["id"]]
+                if not synthetic:
+                    self._items = [x for x in self._items if x["id"] != item["id"]]
+                    self._push_history(item)        # now replayable via ⌘⌥B
+                    self._persist()
                 self._last_finished = time.time()
                 self._cv.notify_all()
 
@@ -294,12 +472,22 @@ class Speaker:
         """
         with self._cv:
             while True:
+                if self._replay is not None:        # ⌘⌥B / ⌘⌥N history replay wins
+                    item, self._replay = self._replay, None
+                    return item
                 if self._play_now is not None:
                     target, self._play_now = self._play_now, None
                     item = next((x for x in self._items if x["id"] == target), None)
                     if item is not None and item["state"] == "queued":
                         return item
                     # requested item vanished or is already playing; fall through
+                # Batch ("Play all from <focus>"): take the next still-queued id,
+                # skipping any that vanished. Plays even in hold mode.
+                while self._play_batch:
+                    target = self._play_batch.pop(0)
+                    item = next((x for x in self._items if x["id"] == target), None)
+                    if item is not None and item["state"] == "queued":
+                        return item
                 if not self._hold:
                     item = next((x for x in self._items if x["state"] == "queued"), None)
                     if item is not None:
@@ -313,9 +501,12 @@ class Speaker:
         voice = item.get("voice") or self.default_voice
         name = item.get("name") or None
 
-        # Gap between consecutive messages (skip if we've been idle a while).
-        # A stop during the gap drops this message too.
-        if self._last_finished:
+        # Gap between consecutive messages (skip if we've been idle a while, or
+        # if a skip/replay asked to jump straight in). A stop during the gap
+        # drops this message too.
+        if self._skip_gap:
+            self._skip_gap = False
+        elif self._last_finished:
             since = time.time() - self._last_finished
             remaining = self.gap - since
             if remaining > 0 and self._stop.wait(remaining):
@@ -344,6 +535,12 @@ class Speaker:
         — checking `self._stop` to abort — and register the player so
         `toggle_pause`/`seek` can find it.
         """
+        # Follow the current system default output (AirPods, Bluetooth speaker,
+        # etc.) rather than whatever was default when the daemon started.
+        device = _refresh_audio_devices()
+        if device != self._last_device:
+            log.info("audio output: %s", device)
+            self._last_device = device
         player = _Player()
         with self._player_lock:
             self._current_player = player
@@ -559,6 +756,10 @@ def _handle(conn: socket.socket, speaker: Speaker) -> None:
         elif cmd == "stop":
             speaker.stop()
             _reply(conn, {"ok": True})
+        elif cmd == "next":
+            _reply(conn, speaker.next())
+        elif cmd == "back":
+            _reply(conn, speaker.back())
         elif cmd == "toggle":
             _reply(conn, speaker.play_pause_or_next())
         elif cmd == "seek":
@@ -569,13 +770,20 @@ def _handle(conn: socket.socket, speaker: Speaker) -> None:
             _reply(conn, {"ok": True, "hold": h})
         elif cmd == "play":
             _reply(conn, {"ok": speaker.play(int(req.get("id", -1)))})
+        elif cmd == "play_all":
+            ids = [int(i) for i in req.get("ids", [])]
+            _reply(conn, {"ok": True, "playing": speaker.play_all(ids)})
         elif cmd == "dismiss":
             _reply(conn, {"ok": speaker.dismiss(int(req.get("id", -1)))})
+        elif cmd == "dismiss_many":
+            ids = [int(i) for i in req.get("ids", [])]
+            _reply(conn, {"ok": True, "dismissed": speaker.dismiss_many(ids)})
         elif cmd == "dismiss_all":
             _reply(conn, {"ok": True, "dismissed": speaker.dismiss_all()})
         elif cmd == "say":
             r = speaker.enqueue(text=req.get("text", ""), voice=req.get("voice"),
-                                name=req.get("name"), play_now=bool(req.get("play")))
+                                name=req.get("name"), cwd=req.get("cwd"),
+                                play_now=bool(req.get("play")))
             _reply(conn, {"ok": True, **r})
         else:
             _reply(conn, {"ok": False, "error": f"unknown cmd {cmd!r}"})

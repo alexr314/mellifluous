@@ -149,6 +149,29 @@ def test_dollar_amounts_treat_decimals_as_cents():
     assert "1,000 dollars and 50 cents" in out
 
 
+def test_dollar_magnitude_suffixes():
+    """$50K/M/B/T read as scale words before 'dollars', not a stray letter."""
+    p = Pipeline([NumberDetector()])
+    assert normalize_text(p, "$50K") == "50 thousand dollars"
+    assert normalize_text(p, "$50M") == "50 million dollars"
+    assert normalize_text(p, "$50B") == "50 billion dollars"
+    assert normalize_text(p, "$3T") == "3 trillion dollars"
+    # lowercase suffix, decimals as a fractional multiplier (not cents)
+    assert normalize_text(p, "$50k") == "50 thousand dollars"
+    assert normalize_text(p, "$1.5M") == "1.5 million dollars"
+    # in prose
+    assert "raised 50 million dollars" in normalize_text(p, "We raised $50M last year.")
+
+
+def test_dollar_magnitude_does_not_swallow_following_word():
+    """A suffix letter must stand alone: '$50Kbps' keeps '$50' as dollars and
+    doesn't read the K as 'thousand'."""
+    p = Pipeline([NumberDetector()])
+    out = normalize_text(p, "$50Kbps")
+    assert "thousand" not in out
+    assert "50 dollars" in out
+
+
 def test_dollar_one_digit_after_point_means_tens_of_cents():
     """$1,000.5 means 50 cents, not 5 cents."""
     p = Pipeline([NumberDetector()])

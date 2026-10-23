@@ -48,6 +48,34 @@ def _system_sounds() -> list[str]:
     return names or [DEFAULT_SOUND]
 
 
+def _origin(it: dict) -> tuple[str, str]:
+    """(focus key, display label) for a message's sender — the agent's --name.
+
+    We group and label by name, not by cwd: many agents share a working
+    directory, so the folder collapses distinct agents together, while --name is
+    the actual identity ("backend", "scinet", ...). Key and label are the same.
+    """
+    name = it.get("name") or "agent"
+    return name, name
+
+
+def _label_for_key(key):
+    """Display label for a focus key. The key *is* the agent name, so it's the
+    label itself — works even when that agent has nothing queued right now."""
+    return key or None
+
+
+def _origins(items: list[dict]) -> list[tuple[str, str]]:
+    """Distinct (key, label) origins across items, in first-seen order."""
+    seen, out = set(), []
+    for it in items:
+        key, label = _origin(it)
+        if key not in seen:
+            seen.add(key)
+            out.append((key, label))
+    return out
+
+
 class MellifluousMenu(rumps.App):
     def __init__(self):
         # quit_button=None: we render our own Quit each rebuild so it survives
@@ -55,6 +83,7 @@ class MellifluousMenu(rumps.App):
         super().__init__("mellifluous", title="◉", quit_button=None)
         self._sig = None
         self._seen = None            # ids seen so far; None until first poll
+        self._focus = None           # origin key to focus on, or None for all
         self._sounds = _system_sounds()
         self._settings = self._load_settings()
         self._timer = rumps.Timer(self._tick, REFRESH)
@@ -162,22 +191,70 @@ class MellifluousMenu(rumps.App):
         items = state.get("items", [])
         hold = state.get("hold")
         paused = state.get("paused")
+
+        # Focus is sticky: it persists until you Unfocus (or pick another),
+        # even after you've played/dismissed everything from that agent — so it
+        # keeps catching new arrivals from there rather than silently dropping.
+        origins = _origins(items)
+        focus_label = _label_for_key(self._focus)
+
+        def in_focus(it):
+            return self._focus is None or _origin(it)[0] == self._focus
+
         queued = [i for i in items if i["state"] == "queued"]
+        focused_queued = [i for i in queued if in_focus(i)]
         self.title = f"◉ {len(items)}" if items else "◉"
 
-        self._add_label(f"{len(queued)} queued" + ("   ·   holding" if hold else ""))
+        if self._focus is None:
+            self._add_label(f"{len(queued)} queued" + ("   ·   holding" if hold else ""))
+        else:
+            self._add_label(f"{len(focused_queued)}/{len(queued)} queued   ·   focus: {focus_label}")
+
+        # Focus picker — shown when there's a choice (>1 origin) or a focus is
+        # active (so you can switch or it stays discoverable while filtering).
+        if len(origins) > 1 or self._focus is not None:
+            fmenu = rumps.MenuItem("Focus")
+            everything = rumps.MenuItem("Everything", callback=self._set_focus(None))
+            everything.state = 1 if self._focus is None else 0
+            fmenu.add(everything)
+            for key, label in origins:
+                n = sum(1 for i in queued if _origin(i)[0] == key)
+                entry = rumps.MenuItem(f"{label}  ({n})", callback=self._set_focus(key))
+                entry.state = 1 if key == self._focus else 0
+                fmenu.add(entry)
+            self.menu.add(fmenu)
+
+        # Unfocus — a one-click clear, right under the Focus dropdown.
+        if self._focus is not None:
+            self.menu.add(rumps.MenuItem(f"Unfocus ({focus_label})", callback=self._set_focus(None)))
+
+        # Play all (respects focus): play the queued messages in order, even in
+        # hold mode. This is the "get all updates from what I'm focused on" verb.
+        if focused_queued:
+            verb = f"▶  Play all from {focus_label}" if self._focus else "▶  Play all"
+            ids = [i["id"] for i in focused_queued]
+            self.menu.add(rumps.MenuItem(f"{verb}  ({len(ids)})", callback=self._play_all(ids)))
+
         self.menu.add(rumps.separator)
 
+        # Item rows: focused items, plus whatever's playing so transport always
+        # has context. The rest is summarised.
+        shown = [it for it in items if in_focus(it) or it["state"] == "playing"]
         if not items:
             self._add_label("  (nothing waiting)")
-        for it in items:
+        elif not shown:
+            self._add_label("  (nothing in this focus)")
+        for it in shown:
             playing = it["state"] == "playing"
             glyph = ("⏸  " if paused else "▶  ") if playing else ""
-            label = glyph + f"{it.get('name') or 'agent'}:  {_snip(it.get('text', ''))}"
+            label = glyph + f"{_origin(it)[1]}:  {_snip(it.get('text', ''))}"
             row = rumps.MenuItem(label)
             row.add(rumps.MenuItem("Play", callback=self._play(it["id"])))
             row.add(rumps.MenuItem("Dismiss", callback=self._dismiss(it["id"])))
             self.menu.add(row)
+        hidden = len(items) - len(shown)
+        if hidden > 0:
+            self._add_label(f"  +{hidden} elsewhere — Focus ▸ Everything to see")
 
         # Transport — only while something is playing; drives the daemon's
         # toggle/seek (time-based ±15s over the growing buffer).
@@ -194,7 +271,14 @@ class MellifluousMenu(rumps.App):
         hold_item = rumps.MenuItem("Hold incoming (pile up)", callback=self._toggle_hold)
         hold_item.state = 1 if hold else 0
         self.menu.add(hold_item)
-        self.menu.add(rumps.MenuItem("Dismiss all", callback=self._dismiss_all))
+        # Dismiss all is focus-aware: when focused (and that agent has items),
+        # it clears only that agent; otherwise it clears everything.
+        focused_ids = [i["id"] for i in items if in_focus(i)] if self._focus else []
+        if self._focus is not None and focused_ids:
+            self.menu.add(rumps.MenuItem(f"Dismiss all from {focus_label}  ({len(focused_ids)})",
+                                         callback=self._dismiss_many(focused_ids)))
+        else:
+            self.menu.add(rumps.MenuItem("Dismiss all", callback=self._dismiss_all))
         self._add_settings()
         self._add_quit()
 
@@ -218,6 +302,26 @@ class MellifluousMenu(rumps.App):
         self.menu.add(rumps.MenuItem("Quit", callback=lambda _: rumps.quit_application()))
 
     # ---- actions ----------------------------------------------------------
+    def _set_focus(self, key):
+        def cb(_):
+            self._focus = key
+            self._refresh_soon()
+        return cb
+
+    def _play_all(self, ids):
+        def cb(_):
+            if ids:
+                request({"cmd": "play_all", "ids": ids})
+                self._refresh_soon()
+        return cb
+
+    def _dismiss_many(self, ids):
+        def cb(_):
+            if ids:
+                request({"cmd": "dismiss_many", "ids": ids})
+                self._refresh_soon()
+        return cb
+
     def _play(self, mid):
         def cb(_):
             request({"cmd": "play", "id": mid})

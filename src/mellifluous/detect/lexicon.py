@@ -48,13 +48,56 @@ from .types import Claimed, Segment, Unclaimed
 # something sensible out of the box. The file, once present, fully overrides.
 DEFAULT_LEXICON: dict[str, str] = {
     "SQLite": "SQL",
-    "Ollama": "O Llama",
+    "Ollama": "O llama",
     "todo": "to do",
+    "todos": "to do's", # hillariously used to sound like "toe-doughs"
+    "readme": "reed me", # my model doesn't get the tense of read right sometimes, reading it as "red me"
 
     # Mac modifier keys, which the TTS model doesn't recognise
     "⌘": "command",
     "⌥": "option",
-    "⌃": "control", # distinct from "^"
+    "⌃": "control", # distinct from "^" believe it or not
+    
+    "§": "section",
+    "_": " ", # most of the time I just want these ignored
+
+    # Math stuff
+    "→": "goes to",
+    "←": "arrow from",
+    "#": "number",
+    "%": "percent",
+    "±": "plus or minus",
+    "∓": "minus or plus",
+    "≈": "approximately equals",
+    "≠": "not equals",
+    "≡": "equiv",
+    "≅": "congruent to",
+    "≤": "less than or equal to",
+    "≥": "greater than or equal to",
+    "<": "less than",
+    ">": "greater than",
+    "≪": "much less than",
+    "≫": "much greater than",
+
+    # Logic / set theory stuff
+    "≺": "precedes",
+    "≻": "succeeds",
+    "⊂": "is a subset of",
+    "⊃": "is a superset of",
+    "⊆": "is a subset of or equal to",
+    "⊇": "is a superset of or equal to",
+    "∈": "element of",
+    "∉": "is not an element of",
+    "¬": "not",
+    "∅": "empty set",
+    # "∪": "union",
+    # "∩": "intersection",
+    # "∧": "logical and",
+    # "∨": "logical or",
+    "∴": "therefore",
+    "∵": "because",
+
+    # Equations should really be in latex and handled sperately...
 
 }
 

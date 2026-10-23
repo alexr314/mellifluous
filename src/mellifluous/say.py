@@ -95,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--stop", action="store_true", help="cut off the current message (the queue is kept)")
     p.add_argument("--clear", action="store_true", help="clear the whole queue (dismiss all messages)")
     p.add_argument("--toggle", action="store_true", help="play/pause the current message")
+    p.add_argument("--next", action="store_true", help="skip to the next message")
+    p.add_argument("--previous", action="store_true", help="replay the previous message (walk back through history)")
     p.add_argument("--back", action="store_true", help="rewind the current message")
     p.add_argument("--forward", action="store_true", help="skip forward in the current message")
     p.add_argument("--seconds", type=float, default=float(os.environ.get("MELLIFLUOUS_SEEK_SECONDS", "15")),
@@ -113,6 +115,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.toggle:
         print(json.dumps(_request({"cmd": "toggle"}, spawn=False)))
+        return 0
+    if args.next:
+        print(json.dumps(_request({"cmd": "next"}, spawn=False)))
+        return 0
+    if args.previous:
+        print(json.dumps(_request({"cmd": "back"}, spawn=False)))
         return 0
     if args.back or args.forward:
         secs = -args.seconds if args.back else args.seconds
@@ -142,8 +150,14 @@ def main(argv: list[str] | None = None) -> int:
         if not text:
             p.error("no text given (pass as arguments, via stdin, or with --clipboard)")
 
+    # Capture the origin folder so the menu bar can focus/play by where a
+    # message came from. (For the ⌘⌥R hotkey this is skhd's cwd, which is fine.)
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
     resp = _request({"cmd": "say", "text": text, "voice": args.voice,
-                     "name": args.name, "play": args.now})
+                     "name": args.name, "play": args.now, "cwd": cwd})
     if not resp.get("ok"):
         print(f"mellifluous-say: {resp.get('error', 'unknown error')}", file=sys.stderr)
         return 1
