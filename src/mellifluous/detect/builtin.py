@@ -351,20 +351,32 @@ class PhoneDetector:
 
 # ---------- numbers (currencies, percents, units) ----------
 
-_DOLLAR    = re.compile(r"\$(\d[\d,]*\d|\d)(?:\.(\d+))?")
+# A dollar amount, with an optional magnitude suffix (K/M/B/T). The suffix
+# must not be followed by another letter, so "$50Kbps" still reads "$50" and
+# leaves "Kbps" alone rather than treating K as "thousand".
+_DOLLAR    = re.compile(r"\$(\d[\d,]*\d|\d)(?:\.(\d+))?(?:([KkMmBbTt])(?![A-Za-z]))?")
 _PERCENT   = re.compile(r"(\d+(?:\.\d+)?)%")
 _UNIT_GLUE = re.compile(r"(\d)([A-Za-zµ]+)\b")
+
+_MAGNITUDE = {"k": "thousand", "m": "million", "b": "billion", "t": "trillion"}
 
 
 def _spoken_dollar(m: re.Match) -> str:
     """Render a captured $amount as natural English.
 
-    The interesting case is the decimal portion: in money, decimals are
-    cents, not a fractional number. $1,000.50 is "one thousand dollars and
-    fifty cents", not "one thousand point fifty dollars". We pad/truncate
-    to two digits so $1,000.5 still reads as 50 cents.
+    A magnitude suffix (K/M/B/T) reads as a scale word: "$50K" -> "50 thousand
+    dollars", "$1.5M" -> "1.5 million dollars". With a suffix the decimal part
+    is a fractional multiplier, not cents.
+
+    Without a suffix the decimal portion is cents, not a fractional number:
+    $1,000.50 is "one thousand dollars and fifty cents", not "one thousand
+    point fifty dollars". We pad/truncate to two digits so $1,000.5 still reads
+    as 50 cents.
     """
-    whole, frac = m.group(1), m.group(2)
+    whole, frac, mag = m.group(1), m.group(2), m.group(3)
+    if mag:
+        num = whole if frac is None else f"{whole}.{frac}"
+        return f"{num} {_MAGNITUDE[mag.lower()]} dollars"
     if frac is None:
         return f"{whole} dollars"
     # Normalize to a 2-digit cents count: ".5" -> 50, ".50" -> 50, ".5000" -> 50.

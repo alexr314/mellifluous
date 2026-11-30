@@ -1,0 +1,27 @@
+# skhd hotkeys for mellifluous (https://github.com/koekeishiya/skhd)
+#
+# Global keyboard control of the speech queue. Copy these lines into your
+# ~/.config/skhd/skhdrc (adjust the path to mellifluous-say for your install),
+# then `skhd --reload`.
+#
+# Deliberate actions (a key you press = "I'm ready") play immediately, even in
+# hold mode. Passive arrivals just queue and notify.
+# ---------------------------------------------------------------------------
+
+# Cmd-Opt-R : read the current clipboard aloud NOW (deliberate -> bypasses hold)
+cmd + alt - r : mellifluous-say -c --now
+
+# Cmd-Opt-P : play/pause the current message, or play the next queued one if idle
+cmd + alt - p : mellifluous-say --toggle
+
+# Cmd-Opt-,  (the "<" key) : rewind 15 seconds
+cmd + alt - 0x2B : mellifluous-say --back
+
+# Cmd-Opt-.  (the ">" key) : skip forward 15 seconds
+cmd + alt - 0x2F : mellifluous-say --forward
+
+# Cmd-Opt-S : stop the current message (the queue is KEPT)
+cmd + alt - s : mellifluous-say --stop
+
+# Optional — Cmd-Opt-Shift-S : clear the whole queue (deliberate flush)
+# cmd + shift + alt - s : mellifluous-say --clear

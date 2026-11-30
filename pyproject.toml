@@ -19,11 +19,18 @@ dependencies = [
     "numpy>=1.26",
 ]
 
+[project.scripts]
+mellifluous-say = "mellifluous.say:main"
+mellifluous-daemon = "mellifluous.daemon:main"
+mellifluous-menubar = "mellifluous.menubar:main"
+
 [project.optional-dependencies]
 # Local Qwen3-TTS on Apple Silicon via mlx-audio. macOS-only.
 local = ["mlx-audio[tts]"]
 # LLM-backed equation reading via Groq (or any provider orchestral-ai supports).
 llm = ["orchestral-ai>=1.4", "python-dotenv>=1.0"]
+# Menu-bar queue control panel (macOS). Pulls in rumps + pyobjc.
+menubar = ["rumps>=0.4"]
 dev = ["pytest>=8"]
 
 [tool.setuptools.packages.find]

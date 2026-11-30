@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  LaunchAgent for the mellifluous menu-bar app (macOS).
+
+  Install:
+    1. Find the absolute path to the menubar entry point:
+         which mellifluous-menubar           # if installed via pip / uv tool
+       (or use:  /path/to/python -m mellifluous.menubar)
+    2. Put that path in <ProgramArguments> below.
+    3. Copy this file to ~/Library/LaunchAgents/com.mellifluous.menubar.plist
+    4. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mellifluous.menubar.plist
+       (to stop:  launchctl bootout gui/$(id -u)/com.mellifluous.menubar)
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mellifluous.menubar</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/ABSOLUTE/PATH/TO/mellifluous-menubar</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/mellifluous-menubar.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/mellifluous-menubar.log</string>
+</dict>
+</plist>
